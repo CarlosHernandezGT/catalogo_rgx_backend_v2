@@ -62,6 +62,7 @@ function validarProducto(b = {}) {
     datos: {
       nombre,
       material: String(b.material ?? '').trim() || null,
+      dimensiones: String(b.dimensiones ?? '').trim() || null,
       descripcion: String(b.descripcion ?? '').trim() || null,
       precio,
       descuento,
@@ -111,9 +112,9 @@ router.post('/productos', async (req, res) => {
   try {
     await cliente.query('BEGIN')
     const { rows } = await cliente.query(
-      `INSERT INTO productos (nombre, material, descripcion, precio, descuento, fotos, disponible, orden)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-      [d.nombre, d.material, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden]
+      `INSERT INTO productos (nombre, material, dimensiones, descripcion, precio, descuento, fotos, disponible, orden)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
+      [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden]
     )
     const id = rows[0].id
     if (d.categorias.length) {
@@ -144,10 +145,10 @@ router.put('/productos/:id', async (req, res) => {
     await cliente.query('BEGIN')
     const r = await cliente.query(
       `UPDATE productos
-          SET nombre=$1, material=$2, descripcion=$3, precio=$4, descuento=$5,
-              fotos=$6, disponible=$7, orden=$8
-        WHERE id=$9`,
-      [d.nombre, d.material, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden, id]
+          SET nombre=$1, material=$2, dimensiones=$3, descripcion=$4, precio=$5, descuento=$6,
+              fotos=$7, disponible=$8, orden=$9
+        WHERE id=$10`,
+      [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden, id]
     )
     if (r.rowCount === 0) {
       await cliente.query('ROLLBACK')

@@ -1,6 +1,6 @@
 // Una sola consulta para público y admin. precio_final ya trae el descuento aplicado.
 export const SQL_PRODUCTOS = `
-  SELECT p.id, p.nombre, p.material, p.descripcion,
+  SELECT p.id, p.nombre, p.material, p.dimensiones, p.descripcion,
          p.precio::float AS precio,
          p.descuento,
          ROUND(p.precio * (100 - p.descuento) / 100.0, 2)::float AS precio_final,
