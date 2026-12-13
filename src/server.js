@@ -14,7 +14,7 @@ const PORT = process.env.PORT || 3000
 app.set('trust proxy', 1)
 app.disable('x-powered-by')
 
-const origenes = (process.env.CORS_ORIGINS || 'http://localhost:5173')
+const origenes = (process.env.CORS_ORIGINS || 'https://catalogo-rgx-frontend-v2.onrender.com')
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean)
@@ -61,4 +61,4 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Error interno' })
 })
 
-app.listen(PORT, () => console.log(`API lista en http://localhost:${PORT}`))
+app.listen(PORT, () => console.log(`API LEVANTADA EN PUERTO ${PORT}`))
