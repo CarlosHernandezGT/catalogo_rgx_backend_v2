@@ -20,12 +20,13 @@ const cachePublica = (_req, res, next) => {
 router.get('/config', limite(60_000, 120, 'Demasiadas solicitudes'), cachePublica, async (_req, res) => {
   try {
     const datos = await conCache('config', async () => {
-      const { rows } = await pool.query("SELECT clave, valor FROM configuracion WHERE clave IN ('aviso', 'colores', 'materiales')")
+      const { rows } = await pool.query("SELECT clave, valor FROM configuracion WHERE clave IN ('aviso', 'colores', 'materiales', 'vitrina')")
       const c = Object.fromEntries(rows.map((r) => [r.clave, r.valor]))
       return {
         aviso: c.aviso?.activo && c.aviso?.texto ? { texto: c.aviso.texto, enlace: c.aviso.enlace || null } : null,
         materiales: Array.isArray(c.materiales) ? c.materiales : [],
         colores: Array.isArray(c.colores) ? c.colores : [], // paleta anterior (respaldo)
+        vitrina: c.vitrina?.activo ? c.vitrina : null,
       }
     })
     res.json(datos)
@@ -76,10 +77,13 @@ router.post('/pedidos', limite(60 * 60_000, 5, 'Ya enviaste varias solicitudes. 
     const descripcion = texto(b.descripcion, 2000)
     const medidas = texto(b.medidas, 120) || null
     const cantidad = b.cantidad ? Math.round(Number(b.cantidad)) : null
+    const enlace = texto(b.enlace_modelo, 300) || null
     const errores = []
+    if (enlace && !/^https:\/\/\S+$/.test(enlace)) errores.push('El enlace del modelo debe empezar con https://')
     if (!cliente) errores.push('Escribe tu nombre')
     if (!contacto || contacto.replace(/\D/g, '').length < 8) errores.push('Escribe un número de WhatsApp o teléfono válido')
-    if (descripcion.length < 10) errores.push('Cuéntanos un poco más de lo que necesitas')
+    // Con enlace a un modelo, la descripción puede ser corta
+    if (descripcion.length < (enlace ? 2 : 10)) errores.push('Cuéntanos un poco más de lo que necesitas')
     if (cantidad !== null && (!Number.isInteger(cantidad) || cantidad < 1 || cantidad > 10000)) errores.push('Cantidad inválida')
     if (errores.length) return res.status(400).json({ error: errores.join('. ') })
 
@@ -90,9 +94,9 @@ router.post('/pedidos', limite(60 * 60_000, 5, 'Ya enviaste varias solicitudes. 
         for (const a of req.files) fotos.push((await subirFoto(a, 'pedidos')).url)
       }
       const { rows } = await pool.query(
-        `INSERT INTO pedidos (origen, cliente, contacto, descripcion, medidas, cantidad, fotos)
-         VALUES ('web', $1, $2, $3, $4, $5, $6) RETURNING id`,
-        [cliente, contacto, descripcion, medidas, cantidad, fotos]
+        `INSERT INTO pedidos (origen, cliente, contacto, descripcion, medidas, cantidad, fotos, enlace_modelo)
+         VALUES ('web', $1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [cliente, contacto, descripcion, medidas, cantidad, fotos, enlace]
       )
       res.status(201).json({ ok: true, id: rows[0].id })
     } catch (e) {
@@ -108,11 +112,12 @@ router.post('/pedidos', limite(60 * 60_000, 5, 'Ya enviaste varias solicitudes. 
 const TIPOS = new Set([
   'visita', 'vista', 'whatsapp', 'instagram', 'cotizacion',
   'wa_general', 'pedido_abrir', 'pedido_enviar', 'filtro', 'busqueda', 'busqueda_vacia', 'compartir', 'aviso',
+  'externo_busqueda', 'externo_clic',
 ])
 // Texto corto y limpio: minúsculas en búsquedas, sin saltos de línea, máximo 40 caracteres
 const limpiarDetalle = (tipo, d) => {
   const t = String(d ?? '').replace(/\s+/g, ' ').trim().slice(0, 40)
-  return tipo === 'busqueda' || tipo === 'busqueda_vacia' ? t.toLowerCase() : t
+  return ['busqueda', 'busqueda_vacia', 'externo_busqueda'].includes(tipo) ? t.toLowerCase() : t
 }
 
 router.post('/eventos', limite(60_000, 60, 'Demasiados eventos'), express.text({ type: '*/*', limit: '2kb' }), async (req, res) => {

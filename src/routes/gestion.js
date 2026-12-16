@@ -65,6 +65,34 @@ const VALIDAR_CONFIG = {
       return { nombre, hex: c.hex.toLowerCase() }
     })
   },
+  // Vitrina de modelos externos (MakerWorld): buscador, temas y modelos destacados
+  vitrina(v) {
+    const url = (u) => {
+      const t = texto(u, 300)
+      if (!t) return null
+      if (!/^https:\/\//.test(t)) throw new Error(`El enlace debe empezar con https://: ${t.slice(0, 40)}`)
+      return t
+    }
+    const temas = (Array.isArray(v?.temas) ? v.temas : []).slice(0, 12).map((t) => ({
+      nombre: texto(t?.nombre, 30),
+      busqueda: texto(t?.busqueda, 60),
+    })).filter((t) => t.nombre && t.busqueda)
+    const destacados = (Array.isArray(v?.destacados) ? v.destacados : []).slice(0, 12).map((d) => {
+      const enlace = url(d?.enlace)
+      const titulo = texto(d?.titulo, 80)
+      if (!titulo || !enlace) throw new Error('Cada modelo destacado necesita título y enlace')
+      const foto = texto(d?.foto, 500)
+      if (foto && !esFoto(foto)) throw new Error(`Foto inválida en "${titulo}"`)
+      return { titulo, enlace, foto, nota: texto(d?.nota, 120) }
+    })
+    return {
+      activo: Boolean(v?.activo),
+      titulo: texto(v?.titulo, 80) ?? '¿No encuentras lo que buscas?',
+      texto: texto(v?.texto, 300) ?? '',
+      temas,
+      destacados,
+    }
+  },
   categorias_gasto: (v) => listaDeTextos(v, 'categorías', 80),
   motivos_precio: (v) => listaDeTextos(v, 'motivos', 60),
   // [{ nombre: 'PLA', colores: [{ nombre, hex }] }, ...]
@@ -209,6 +237,76 @@ router.delete('/trabajos/:id', async (req, res) => {
 
 // ---------- Pedidos ----------
 const ESTADOS = ['nuevo', 'cotizado', 'imprimiendo', 'listo', 'entregado', 'cancelado']
+const hoyGT = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Guatemala' })
+
+const SQL_PEDIDO = `SELECT pedidos.*, total::float AS total,
+         (SELECT v.id FROM ventas v WHERE v.pedido_id = pedidos.id ORDER BY v.id LIMIT 1) AS venta_id,
+         (SELECT v.automatica FROM ventas v WHERE v.pedido_id = pedidos.id ORDER BY v.id LIMIT 1) AS venta_automatica
+    FROM pedidos`
+
+// Mantiene la venta del pedido al día con su estado:
+// - Entregado y sin venta (y con total) -> crea la venta automática (1 renglón con el total, efectivo, fecha de hoy).
+// - Entregado con venta automática -> actualiza cliente y monto si cambiaron.
+// - Cualquier otro estado -> quita la venta automática (las que registraste o editaste a mano no se tocan).
+// Devuelve qué hizo: 'creada' | 'quitada' | 'sin_total' | null
+async function sincronizarVenta(db, pedido) {
+  const { rows: ventas } = await db.query('SELECT id, automatica FROM ventas WHERE pedido_id = $1 ORDER BY id', [pedido.id])
+  const auto = ventas.find((v) => v.automatica)
+
+  if (pedido.estado !== 'entregado') {
+    if (!auto) return null
+    await db.query('DELETE FROM ventas WHERE pedido_id = $1 AND automatica', [pedido.id])
+    return 'quitada'
+  }
+
+  const descripcion = (
+    (pedido.descripcion || `Pedido #${pedido.id}`).split('\n')[0].slice(0, 170) +
+    (pedido.cantidad > 1 ? ` (${pedido.cantidad} pzas)` : '')
+  ).slice(0, 200)
+
+  if (auto) {
+    if (pedido.total == null) return null
+    await db.query('UPDATE ventas SET cliente = $1 WHERE id = $2', [pedido.cliente, auto.id])
+    await db.query('UPDATE venta_items SET descripcion = $1, precio_unitario = $2 WHERE venta_id = $3', [descripcion, pedido.total, auto.id])
+    return null
+  }
+  if (ventas.length) return null // ya registraste la venta a mano
+  if (pedido.total == null) return 'sin_total'
+
+  const { rows } = await db.query(
+    `INSERT INTO ventas (fecha, cliente, pedido_id, metodo_pago, tipo_precio, notas, automatica)
+     VALUES ($1, $2, $3, 'efectivo', 'normal', 'Registrada al entregar el pedido', true) RETURNING id`,
+    [hoyGT(), pedido.cliente, pedido.id]
+  )
+  await db.query(
+    `INSERT INTO venta_items (venta_id, producto_id, descripcion, cantidad, precio_lista, precio_unitario)
+     VALUES ($1, NULL, $2, 1, NULL, $3)`,
+    [rows[0].id, descripcion, pedido.total]
+  )
+  return 'creada'
+}
+
+// Guarda el pedido y su venta en una sola transacción y devuelve el pedido con venta_id y lo que pasó con la venta.
+async function guardarConVenta(res, escribir, codigo = 200) {
+  const db = await pool.connect()
+  try {
+    await db.query('BEGIN')
+    const pedido = await escribir(db)
+    if (!pedido) {
+      await db.query('ROLLBACK')
+      return res.status(404).json({ error: 'Pedido no encontrado' })
+    }
+    const venta = await sincronizarVenta(db, pedido)
+    const { rows } = await db.query(`${SQL_PEDIDO} WHERE pedidos.id = $1`, [pedido.id])
+    await db.query('COMMIT')
+    res.status(codigo).json({ ...rows[0], venta })
+  } catch (err) {
+    await db.query('ROLLBACK').catch(() => {})
+    fallo(err, res)
+  } finally {
+    db.release()
+  }
+}
 
 function validarPedido(b = {}) {
   const errores = []
@@ -225,6 +323,7 @@ function validarPedido(b = {}) {
     d: {
       cliente, contacto: texto(b.contacto, 80), descripcion: texto(b.descripcion, 2000), medidas: texto(b.medidas, 120),
       cantidad, total, estado, notas: texto(b.notas, 2000), fotos,
+      enlace: /^https:\/\//.test(String(b.enlace_modelo ?? '').trim()) ? texto(b.enlace_modelo, 300) : null,
     },
   }
 }
@@ -233,9 +332,7 @@ router.get('/pedidos', async (_req, res) => {
   try {
     res.json(
       (await pool.query(
-        `SELECT pedidos.*, total::float AS total,
-                (SELECT v.id FROM ventas v WHERE v.pedido_id = pedidos.id ORDER BY v.id LIMIT 1) AS venta_id
-           FROM pedidos
+        `${SQL_PEDIDO}
           ORDER BY CASE estado WHEN 'nuevo' THEN 0 WHEN 'cotizado' THEN 1 WHEN 'imprimiendo' THEN 2 WHEN 'listo' THEN 3 ELSE 4 END,
                    creado_en DESC
           LIMIT 500`
@@ -249,16 +346,16 @@ router.get('/pedidos', async (_req, res) => {
 router.post('/pedidos', async (req, res) => {
   const { errores, d } = validarPedido(req.body)
   if (errores.length) return res.status(400).json({ error: errores.join('. ') })
-  try {
-    const { rows } = await pool.query(
-      `INSERT INTO pedidos (origen, cliente, contacto, descripcion, medidas, cantidad, total, estado, notas, fotos)
-       VALUES ('panel',$1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *, total::float AS total`,
-      [d.cliente, d.contacto, d.descripcion, d.medidas, d.cantidad, d.total, d.estado, d.notas, d.fotos]
-    )
-    res.status(201).json(rows[0])
-  } catch (err) {
-    fallo(err, res)
-  }
+  await guardarConVenta(
+    res,
+    async (db) =>
+      (await db.query(
+        `INSERT INTO pedidos (origen, cliente, contacto, descripcion, medidas, cantidad, total, estado, notas, fotos, enlace_modelo)
+         VALUES ('panel',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *, total::float AS total`,
+        [d.cliente, d.contacto, d.descripcion, d.medidas, d.cantidad, d.total, d.estado, d.notas, d.fotos, d.enlace]
+      )).rows[0],
+    201
+  )
 })
 
 router.put('/pedidos/:id', async (req, res) => {
@@ -266,34 +363,26 @@ router.put('/pedidos/:id', async (req, res) => {
   if (!id) return
   const { errores, d } = validarPedido(req.body)
   if (errores.length) return res.status(400).json({ error: errores.join('. ') })
-  try {
-    const { rows } = await pool.query(
+  await guardarConVenta(res, async (db) =>
+    (await db.query(
       `UPDATE pedidos SET cliente=$1, contacto=$2, descripcion=$3, medidas=$4, cantidad=$5, total=$6, estado=$7,
-              notas=$8, fotos=$9, actualizado_en=now()
-        WHERE id=$10 RETURNING *, total::float AS total`,
-      [d.cliente, d.contacto, d.descripcion, d.medidas, d.cantidad, d.total, d.estado, d.notas, d.fotos, id]
-    )
-    if (!rows.length) return res.status(404).json({ error: 'Pedido no encontrado' })
-    res.json(rows[0])
-  } catch (err) {
-    fallo(err, res)
-  }
+              notas=$8, fotos=$9, enlace_modelo=$10, actualizado_en=now()
+        WHERE id=$11 RETURNING *, total::float AS total`,
+      [d.cliente, d.contacto, d.descripcion, d.medidas, d.cantidad, d.total, d.estado, d.notas, d.fotos, d.enlace, id]
+    )).rows[0]
+  )
 })
 
 router.patch('/pedidos/:id', async (req, res) => {
   const id = idParam(req, res)
   if (!id) return
   if (!ESTADOS.includes(req.body?.estado)) return res.status(400).json({ error: 'Estado inválido' })
-  try {
-    const { rows } = await pool.query(
+  await guardarConVenta(res, async (db) =>
+    (await db.query(
       'UPDATE pedidos SET estado=$1, actualizado_en=now() WHERE id=$2 RETURNING *, total::float AS total',
       [req.body.estado, id]
-    )
-    if (!rows.length) return res.status(404).json({ error: 'Pedido no encontrado' })
-    res.json(rows[0])
-  } catch (err) {
-    fallo(err, res)
-  }
+    )).rows[0]
+  )
 })
 
 router.delete('/pedidos/:id', async (req, res) => {
@@ -337,7 +426,7 @@ router.get('/estadisticas', async (req, res) => {
       // Clics con texto: de dónde llegan, qué buscan, qué filtran, qué botón de WhatsApp tocan
       pool.query(
         `SELECT tipo, detalle, SUM(cantidad)::int AS cantidad FROM estadisticas
-          WHERE dia >= ${desde} AND detalle <> '' AND tipo IN ('visita','filtro','busqueda','busqueda_vacia','wa_general','pedido_abrir')
+          WHERE dia >= ${desde} AND detalle <> '' AND tipo IN ('visita','filtro','busqueda','busqueda_vacia','wa_general','pedido_abrir','externo_busqueda','externo_clic')
           GROUP BY tipo, detalle ORDER BY cantidad DESC`,
         [dias]
       ),
@@ -353,6 +442,8 @@ router.get('/estadisticas', async (req, res) => {
       busquedasVacias: agrupar('busqueda_vacia', 25),
       whatsappGeneral: agrupar('wa_general'),
       pedidoDesde: agrupar('pedido_abrir'),
+      externoBusquedas: agrupar('externo_busqueda', 25),
+      externoClics: agrupar('externo_clic', 25),
     })
   } catch (err) {
     fallo(err, res)

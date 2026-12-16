@@ -74,7 +74,7 @@ function validarVenta(b = {}) {
 
 const SQL_VENTAS = `
   SELECT v.id, to_char(v.fecha, 'YYYY-MM-DD') AS fecha, v.cliente, v.pedido_id, v.metodo_pago,
-         v.tipo_precio, v.motivo_precio, v.notas,
+         v.tipo_precio, v.motivo_precio, v.notas, v.automatica,
          SUM(i.cantidad * i.precio_unitario)::float AS total,
          SUM(i.cantidad * GREATEST(COALESCE(i.precio_lista, i.precio_unitario) - i.precio_unitario, 0))::float AS descuento,
          json_agg(json_build_object(
@@ -147,7 +147,8 @@ router.put('/ventas/:id', async (req, res) => {
   try {
     await cliente.query('BEGIN')
     const r = await cliente.query(
-      `UPDATE ventas SET fecha=$1, cliente=$2, pedido_id=$3, metodo_pago=$4, tipo_precio=$5, motivo_precio=$6, notas=$7
+      `UPDATE ventas SET fecha=$1, cliente=$2, pedido_id=$3, metodo_pago=$4, tipo_precio=$5, motivo_precio=$6, notas=$7,
+              automatica=false
         WHERE id=$8`,
       [d.fecha, d.cliente, d.pedidoId, d.metodo, d.tipo, d.motivo, d.notas, id]
     )
