@@ -6,6 +6,8 @@ import { limpiarCache } from '../cache.js'
 import { SQL_PRODUCTOS, SQL_CATEGORIAS } from '../queries.js'
 import { credencialesValidas, crearToken, requireAdmin } from '../auth.js'
 import { subidaActiva, subirFoto, ErrorFoto, LIMITE_BYTES, MAX_FOTOS } from '../fotos.js'
+import gestion from './gestion.js'
+import finanzas from './finanzas.js'
 
 const router = Router()
 
@@ -82,6 +84,10 @@ router.post('/fotos', limiteSubidas, (req, res) => {
   })
 })
 
+// ---------- Pedidos, trabajos, ajustes, estadísticas y limpieza de fotos ----------
+router.use(gestion)
+router.use(finanzas)
+
 // ---------- Validación ----------
 function validarProducto(b = {}) {
   const errores = []
@@ -110,6 +116,14 @@ function validarProducto(b = {}) {
   if (!Number.isInteger(cantidadMayoreo) || cantidadMayoreo < 2 || cantidadMayoreo > 999)
     errores.push('La cantidad para el precio por cantidad debe ser entre 2 y 999')
 
+  const colores = [...new Set((Array.isArray(b.colores) ? b.colores : []).map((c) => String(c).trim()).filter(Boolean))]
+  if (colores.length > 30 || colores.some((c) => c.length > 30)) errores.push('Colores inválidos')
+
+  const textoEtiqueta = String(b.texto_etiqueta ?? '').trim().slice(0, 60) || null
+
+  const descuentoHasta = b.descuento_hasta ? new Date(b.descuento_hasta) : null
+  if (descuentoHasta && Number.isNaN(descuentoHasta.getTime())) errores.push('Fecha de fin del descuento inválida')
+
   const orden = Math.round(Number(b.orden ?? 0))
   if (!Number.isFinite(orden)) errores.push('Orden inválido')
 
@@ -137,6 +151,10 @@ function validarProducto(b = {}) {
       descuento_monto: descuentoMonto,
       precio_mayoreo: precioMayoreo,
       cantidad_mayoreo: cantidadMayoreo,
+      colores,
+      personalizable: Boolean(b.personalizable),
+      texto_etiqueta: textoEtiqueta,
+      descuento_hasta: descuentoHasta,
       fotos,
       disponible: b.disponible === undefined ? true : Boolean(b.disponible),
       orden,
@@ -184,10 +202,12 @@ router.post('/productos', async (req, res) => {
     await cliente.query('BEGIN')
     const { rows } = await cliente.query(
       `INSERT INTO productos (nombre, material, dimensiones, descripcion, precio, descuento, fotos, disponible, orden,
-                             descuento_monto, precio_mayoreo, cantidad_mayoreo)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+                             descuento_monto, precio_mayoreo, cantidad_mayoreo,
+                             colores, personalizable, texto_etiqueta, descuento_hasta)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
       [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden,
-       d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo]
+       d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo,
+       d.colores, d.personalizable, d.texto_etiqueta, d.descuento_hasta]
     )
     const id = rows[0].id
     if (d.categorias.length) {
@@ -220,10 +240,12 @@ router.put('/productos/:id', async (req, res) => {
       `UPDATE productos
           SET nombre=$1, material=$2, dimensiones=$3, descripcion=$4, precio=$5, descuento=$6,
               fotos=$7, disponible=$8, orden=$9,
-              descuento_monto=$10, precio_mayoreo=$11, cantidad_mayoreo=$12
-        WHERE id=$13`,
+              descuento_monto=$10, precio_mayoreo=$11, cantidad_mayoreo=$12,
+              colores=$13, personalizable=$14, texto_etiqueta=$15, descuento_hasta=$16
+        WHERE id=$17`,
       [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden,
-       d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo, id]
+       d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo,
+       d.colores, d.personalizable, d.texto_etiqueta, d.descuento_hasta, id]
     )
     if (r.rowCount === 0) {
       await cliente.query('ROLLBACK')
@@ -290,7 +312,7 @@ router.delete('/productos/:id', async (req, res) => {
 })
 
 // ---------- Descuento masivo ----------
-// body: { porcentaje?: 0-100, monto?: Q, categoria_id?: número }  (sin categoria_id = todos los productos)
+// body: { porcentaje?: 0-100, monto?: Q, categoria_id?: número, hasta?: fecha ISO }  (sin categoria_id = todos)
 // Se usa uno u otro: poner un tipo de descuento quita el otro. Con 0 se quitan ambos.
 router.post('/descuentos', async (req, res) => {
   const usarMonto = req.body?.monto !== undefined && req.body?.monto !== null
@@ -302,16 +324,22 @@ router.post('/descuentos', async (req, res) => {
   if (categoriaId !== null && (!Number.isInteger(categoriaId) || categoriaId <= 0))
     return res.status(400).json({ error: 'Categoría inválida' })
 
+  const hasta = req.body?.hasta ? new Date(req.body.hasta) : null
+  if (hasta && Number.isNaN(hasta.getTime())) return res.status(400).json({ error: 'Fecha inválida' })
+
   // Un descuento en Q nunca deja el precio en negativo: se limita al precio del producto
-  const sets = usarMonto ? 'descuento = 0, descuento_monto = LEAST($1, precio)' : 'descuento = $1, descuento_monto = 0'
+  const sets =
+    (usarMonto ? 'descuento = 0, descuento_monto = LEAST($1, precio)' : 'descuento = $1, descuento_monto = 0') +
+    ', descuento_hasta = $2'
+  const fechaFin = valor === 0 ? null : hasta
   try {
     const r =
       categoriaId === null
-        ? await pool.query(`UPDATE productos SET ${sets}`, [valor])
+        ? await pool.query(`UPDATE productos SET ${sets}`, [valor, fechaFin])
         : await pool.query(
             `UPDATE productos SET ${sets}
-              WHERE id IN (SELECT producto_id FROM producto_categorias WHERE categoria_id = $2)`,
-            [valor, categoriaId]
+              WHERE id IN (SELECT producto_id FROM producto_categorias WHERE categoria_id = $3)`,
+            [valor, fechaFin, categoriaId]
           )
     limpiarCache()
     res.json({ actualizados: r.rowCount })

@@ -1,11 +1,16 @@
 // Una sola consulta para público y admin. precio_final ya trae el descuento aplicado
 // (primero el porcentaje y luego el monto fijo en Q; nunca baja de 0).
+// Si el descuento tiene fecha de fin y ya pasó, precio_final vuelve al precio normal.
 export const SQL_PRODUCTOS = `
   SELECT p.id, p.nombre, p.material, p.dimensiones, p.descripcion,
          p.precio::float AS precio,
          p.descuento,
          p.descuento_monto::float AS descuento_monto,
-         GREATEST(0, ROUND(p.precio * (100 - p.descuento) / 100.0, 2) - p.descuento_monto)::float AS precio_final,
+         (CASE WHEN p.descuento_hasta IS NULL OR p.descuento_hasta > now()
+               THEN GREATEST(0, ROUND(p.precio * (100 - p.descuento) / 100.0, 2) - p.descuento_monto)
+               ELSE p.precio END)::float AS precio_final,
+         p.descuento_hasta,
+         p.colores, p.personalizable, p.texto_etiqueta,
          p.precio_mayoreo::float AS precio_mayoreo,
          p.cantidad_mayoreo,
          p.fotos, p.disponible, p.orden,

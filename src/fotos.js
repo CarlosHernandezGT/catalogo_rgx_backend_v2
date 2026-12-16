@@ -75,7 +75,7 @@ export class ErrorFoto extends Error {
 }
 
 // Recibe un archivo de multer ({ buffer, originalname }) y devuelve la URL pública
-export async function subirFoto(archivo) {
+export async function subirFoto(archivo, carpeta = 'productos') {
   let webp
   try {
     webp = await sharp(archivo.buffer, { failOn: 'error' })
@@ -92,7 +92,7 @@ export async function subirFoto(archivo) {
   await asegurarBucket()
 
   const fecha = new Date().toISOString().slice(0, 7) // 2026-12
-  const ruta = `productos/${fecha}/${crypto.randomBytes(5).toString('hex')}-${slug(archivo.originalname)}.webp`
+  const ruta = `${carpeta}/${fecha}/${crypto.randomBytes(5).toString('hex')}-${slug(archivo.originalname)}.webp`
 
   const r = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${ruta}`, {
     method: 'POST',
@@ -109,4 +109,39 @@ export async function subirFoto(archivo) {
     url: `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/${ruta}`,
     bytes: webp.length,
   }
+}
+
+// ---------- Limpieza: listar y borrar fotos que ya no usa nadie ----------
+const PREFIJO_PUBLICO = () => `${SUPABASE_URL}/storage/v1/object/public/${BUCKET}/`
+
+// Lista todos los archivos del bucket (recorre las subcarpetas)
+export async function listarFotos(prefijo = '') {
+  const archivos = []
+  for (let offset = 0; ; offset += 1000) {
+    const r = await fetch(`${SUPABASE_URL}/storage/v1/object/list/${BUCKET}`, {
+      method: 'POST',
+      headers: cabeceras({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ prefix: prefijo, limit: 1000, offset, sortBy: { column: 'name', order: 'asc' } }),
+    })
+    if (!r.ok) throw new ErrorFoto(`No se pudo leer el bucket de Supabase (${r.status})`, 502)
+    const lista = await r.json()
+    for (const item of lista) {
+      const ruta = prefijo ? `${prefijo}/${item.name}` : item.name
+      if (item.id === null) archivos.push(...(await listarFotos(ruta))) // es una carpeta
+      else archivos.push({ ruta, url: PREFIJO_PUBLICO() + ruta, bytes: item.metadata?.size ?? 0, creado: item.created_at })
+    }
+    if (lista.length < 1000) break
+  }
+  return archivos
+}
+
+export async function borrarFotos(rutas) {
+  if (!rutas.length) return 0
+  const r = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}`, {
+    method: 'DELETE',
+    headers: cabeceras({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ prefixes: rutas }),
+  })
+  if (!r.ok) throw new ErrorFoto(`Supabase no permitió borrar las fotos (${r.status})`, 502)
+  return rutas.length
 }

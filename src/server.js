@@ -7,6 +7,7 @@ import { conCache } from './cache.js'
 import { SQL_PRODUCTOS, SQL_CATEGORIAS } from './queries.js'
 import { adminActivo } from './auth.js'
 import adminRouter from './routes/admin.js'
+import publicoRouter from './routes/publico.js'
 
 const app = express()
 const PORT = process.env.PORT || 3000
@@ -77,6 +78,8 @@ app.get('/api/categorias', limitePublico, cachePublica, async (_req, res) => {
     res.status(500).json({ error: 'No se pudieron cargar las categorías' })
   }
 })
+
+app.use('/api', publicoRouter)
 
 if (adminActivo) app.use('/api/admin', adminRouter)
 
