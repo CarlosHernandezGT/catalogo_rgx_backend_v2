@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import express from 'express'
 import cors from 'cors'
+import rateLimit from 'express-rate-limit'
 import { pool } from './db.js'
 import { conCache } from './cache.js'
 import { SQL_PRODUCTOS, SQL_CATEGORIAS } from './queries.js'
@@ -16,7 +17,7 @@ app.disable('x-powered-by')
 
 const origenes = (process.env.CORS_ORIGINS || 'https://catalogo-rgx-frontend-v2.onrender.com')
   .split(',')
-  .map((o) => o.trim())
+  .map((o) => o.trim().replace(/\/+$/, '')) // sin / final: el navegador nunca la manda
   .filter(Boolean)
 
 app.use(
@@ -28,9 +29,36 @@ app.use(
 )
 app.use(express.json({ limit: '100kb' }))
 
+// Cabeceras de seguridad básicas (equivalente ligero a helmet, sin dependencias extra)
+app.use((_req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'Strict-Transport-Security': 'max-age=15552000; includeSubDomains',
+  })
+  next()
+})
+
+// Límite generoso para las rutas públicas: frena abusos sin afectar a clientes normales
+const limitePublico = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Demasiadas solicitudes, intenta en un momento.' },
+})
+
+// El navegador puede reutilizar la respuesta 60 s (igual que la caché del servidor)
+const cachePublica = (_req, res, next) => {
+  res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
+  next()
+}
+
 app.get('/api/health', (_req, res) => res.json({ ok: true }))
 
-app.get('/api/productos', async (_req, res) => {
+app.get('/api/productos', limitePublico, cachePublica, async (_req, res) => {
   try {
     const datos = await conCache('productos', async () => (await pool.query(SQL_PRODUCTOS)).rows)
     // El público no necesita ids de categoría ni el orden interno
@@ -41,7 +69,7 @@ app.get('/api/productos', async (_req, res) => {
   }
 })
 
-app.get('/api/categorias', async (_req, res) => {
+app.get('/api/categorias', limitePublico, cachePublica, async (_req, res) => {
   try {
     res.json(await conCache('categorias', async () => (await pool.query(SQL_CATEGORIAS)).rows))
   } catch (err) {

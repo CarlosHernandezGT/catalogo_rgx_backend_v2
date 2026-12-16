@@ -1,9 +1,11 @@
 import { Router } from 'express'
 import rateLimit from 'express-rate-limit'
+import multer from 'multer'
 import { pool } from '../db.js'
 import { limpiarCache } from '../cache.js'
 import { SQL_PRODUCTOS, SQL_CATEGORIAS } from '../queries.js'
 import { credencialesValidas, crearToken, requireAdmin } from '../auth.js'
+import { subidaActiva, subirFoto, ErrorFoto, LIMITE_BYTES, MAX_FOTOS } from '../fotos.js'
 
 const router = Router()
 
@@ -24,8 +26,61 @@ router.post('/login', limiteLogin, async (req, res) => {
   res.status(401).json({ error: 'Usuario o contraseña incorrectos' })
 })
 
-// Todo lo que sigue exige sesión
+// Todo lo que sigue exige sesión y nunca se guarda en caché
 router.use(requireAdmin)
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'no-store')
+  next()
+})
+
+// ---------- Configuración que el panel necesita saber ----------
+router.get('/config', (_req, res) => {
+  res.json({ subidaFotos: subidaActiva, maxFotos: MAX_FOTOS, limiteMB: LIMITE_BYTES / 1024 / 1024 })
+})
+
+// ---------- Subida de fotos ----------
+// Las fotos se reciben en memoria (no se escriben en el disco de Render) y se mandan a Supabase
+const recibirFotos = multer({
+  storage: multer.memoryStorage(),
+  defParamCharset: 'utf8', // nombres con tildes y ñ
+  limits: { fileSize: LIMITE_BYTES, files: MAX_FOTOS },
+  fileFilter: (_req, archivo, cb) => cb(null, archivo.mimetype.startsWith('image/')),
+}).array('fotos', MAX_FOTOS)
+
+const limiteSubidas = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Demasiadas subidas seguidas. Espera unos minutos.' },
+})
+
+router.post('/fotos', limiteSubidas, (req, res) => {
+  if (!subidaActiva) {
+    return res.status(503).json({ error: 'La subida de fotos no está configurada en el servidor (faltan las claves de Supabase).' })
+  }
+  recibirFotos(req, res, async (err) => {
+    if (err) {
+      const mensajes = {
+        LIMIT_FILE_SIZE: `Cada foto puede pesar máximo ${LIMITE_BYTES / 1024 / 1024} MB`,
+        LIMIT_FILE_COUNT: `Máximo ${MAX_FOTOS} fotos a la vez`,
+        LIMIT_UNEXPECTED_FILE: `Máximo ${MAX_FOTOS} fotos a la vez`,
+      }
+      return res.status(400).json({ error: mensajes[err.code] || 'No se pudieron recibir las fotos' })
+    }
+    if (!req.files?.length) return res.status(400).json({ error: 'No llegó ninguna imagen' })
+
+    try {
+      const subidas = []
+      for (const archivo of req.files) subidas.push(await subirFoto(archivo))
+      res.status(201).json({ fotos: subidas.map((s) => s.url) })
+    } catch (e) {
+      if (e instanceof ErrorFoto) return res.status(e.estado).json({ error: e.message })
+      console.error(e)
+      res.status(500).json({ error: 'Error al subir las fotos' })
+    }
+  })
+})
 
 // ---------- Validación ----------
 function validarProducto(b = {}) {
@@ -41,6 +96,19 @@ function validarProducto(b = {}) {
   const descuento = Math.round(Number(b.descuento ?? 0))
   if (!Number.isFinite(descuento) || descuento < 0 || descuento > 100)
     errores.push('El descuento debe estar entre 0 y 100')
+
+  const descuentoMonto = Math.round(Number(b.descuento_monto ?? 0) * 100) / 100
+  if (!Number.isFinite(descuentoMonto) || descuentoMonto < 0 || descuentoMonto > 1_000_000)
+    errores.push('Descuento en Q inválido')
+  if (Number.isFinite(precio) && descuentoMonto > precio) errores.push('El descuento en Q no puede ser mayor que el precio')
+
+  const sinMayoreo = b.precio_mayoreo === null || b.precio_mayoreo === undefined || b.precio_mayoreo === ''
+  const precioMayoreo = sinMayoreo ? null : Math.round(Number(b.precio_mayoreo) * 100) / 100
+  if (!sinMayoreo && (!Number.isFinite(precioMayoreo) || precioMayoreo < 0 || precioMayoreo > 1_000_000))
+    errores.push('Precio por cantidad inválido')
+  const cantidadMayoreo = Math.round(Number(b.cantidad_mayoreo ?? 2))
+  if (!Number.isInteger(cantidadMayoreo) || cantidadMayoreo < 2 || cantidadMayoreo > 999)
+    errores.push('La cantidad para el precio por cantidad debe ser entre 2 y 999')
 
   const orden = Math.round(Number(b.orden ?? 0))
   if (!Number.isFinite(orden)) errores.push('Orden inválido')
@@ -66,6 +134,9 @@ function validarProducto(b = {}) {
       descripcion: String(b.descripcion ?? '').trim() || null,
       precio,
       descuento,
+      descuento_monto: descuentoMonto,
+      precio_mayoreo: precioMayoreo,
+      cantidad_mayoreo: cantidadMayoreo,
       fotos,
       disponible: b.disponible === undefined ? true : Boolean(b.disponible),
       orden,
@@ -112,9 +183,11 @@ router.post('/productos', async (req, res) => {
   try {
     await cliente.query('BEGIN')
     const { rows } = await cliente.query(
-      `INSERT INTO productos (nombre, material, dimensiones, descripcion, precio, descuento, fotos, disponible, orden)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
-      [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden]
+      `INSERT INTO productos (nombre, material, dimensiones, descripcion, precio, descuento, fotos, disponible, orden,
+                             descuento_monto, precio_mayoreo, cantidad_mayoreo)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+      [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden,
+       d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo]
     )
     const id = rows[0].id
     if (d.categorias.length) {
@@ -146,9 +219,11 @@ router.put('/productos/:id', async (req, res) => {
     const r = await cliente.query(
       `UPDATE productos
           SET nombre=$1, material=$2, dimensiones=$3, descripcion=$4, precio=$5, descuento=$6,
-              fotos=$7, disponible=$8, orden=$9
-        WHERE id=$10`,
-      [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden, id]
+              fotos=$7, disponible=$8, orden=$9,
+              descuento_monto=$10, precio_mayoreo=$11, cantidad_mayoreo=$12
+        WHERE id=$13`,
+      [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden,
+       d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo, id]
     )
     if (r.rowCount === 0) {
       await cliente.query('ROLLBACK')
@@ -215,24 +290,28 @@ router.delete('/productos/:id', async (req, res) => {
 })
 
 // ---------- Descuento masivo ----------
-// body: { porcentaje: 0-100, categoria_id?: número }  (sin categoria_id = todos los productos)
+// body: { porcentaje?: 0-100, monto?: Q, categoria_id?: número }  (sin categoria_id = todos los productos)
+// Se usa uno u otro: poner un tipo de descuento quita el otro. Con 0 se quitan ambos.
 router.post('/descuentos', async (req, res) => {
-  const porcentaje = Math.round(Number(req.body?.porcentaje))
-  if (!Number.isFinite(porcentaje) || porcentaje < 0 || porcentaje > 100)
-    return res.status(400).json({ error: 'El porcentaje debe estar entre 0 y 100' })
+  const usarMonto = req.body?.monto !== undefined && req.body?.monto !== null
+  const valor = usarMonto ? Math.round(Number(req.body.monto) * 100) / 100 : Math.round(Number(req.body?.porcentaje))
+  if (!Number.isFinite(valor) || valor < 0 || (!usarMonto && valor > 100))
+    return res.status(400).json({ error: usarMonto ? 'Monto inválido' : 'El porcentaje debe estar entre 0 y 100' })
 
   const categoriaId = req.body?.categoria_id == null ? null : Number(req.body.categoria_id)
   if (categoriaId !== null && (!Number.isInteger(categoriaId) || categoriaId <= 0))
     return res.status(400).json({ error: 'Categoría inválida' })
 
+  // Un descuento en Q nunca deja el precio en negativo: se limita al precio del producto
+  const sets = usarMonto ? 'descuento = 0, descuento_monto = LEAST($1, precio)' : 'descuento = $1, descuento_monto = 0'
   try {
     const r =
       categoriaId === null
-        ? await pool.query('UPDATE productos SET descuento = $1', [porcentaje])
+        ? await pool.query(`UPDATE productos SET ${sets}`, [valor])
         : await pool.query(
-            `UPDATE productos SET descuento = $1
+            `UPDATE productos SET ${sets}
               WHERE id IN (SELECT producto_id FROM producto_categorias WHERE categoria_id = $2)`,
-            [porcentaje, categoriaId]
+            [valor, categoriaId]
           )
     limpiarCache()
     res.json({ actualizados: r.rowCount })
