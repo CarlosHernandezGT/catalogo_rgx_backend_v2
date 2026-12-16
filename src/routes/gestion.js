@@ -313,13 +313,14 @@ router.get('/estadisticas', async (req, res) => {
   const dias = Math.min(365, Math.max(1, Math.round(Number(req.query.dias) || 30)))
   try {
     const desde = `(now() AT TIME ZONE 'America/Guatemala')::date - ($1::int - 1)`
-    const [porProducto, porDia] = await Promise.all([
+    const [porProducto, porDia, porDetalle] = await Promise.all([
       pool.query(
         `SELECT e.producto_id, p.nombre, p.fotos[1] AS foto,
                 SUM(e.cantidad) FILTER (WHERE e.tipo = 'vista')::int      AS vistas,
                 SUM(e.cantidad) FILTER (WHERE e.tipo = 'whatsapp')::int   AS whatsapp,
                 SUM(e.cantidad) FILTER (WHERE e.tipo = 'instagram')::int  AS instagram,
-                SUM(e.cantidad) FILTER (WHERE e.tipo = 'cotizacion')::int AS cotizacion
+                SUM(e.cantidad) FILTER (WHERE e.tipo = 'cotizacion')::int AS cotizacion,
+                SUM(e.cantidad) FILTER (WHERE e.tipo = 'compartir')::int  AS compartir
            FROM estadisticas e JOIN productos p ON p.id = e.producto_id
           WHERE e.dia >= ${desde} AND e.producto_id > 0
           GROUP BY e.producto_id, p.nombre, p.fotos
@@ -333,8 +334,26 @@ router.get('/estadisticas', async (req, res) => {
           GROUP BY dia, tipo ORDER BY dia`,
         [dias]
       ),
+      // Clics con texto: de dónde llegan, qué buscan, qué filtran, qué botón de WhatsApp tocan
+      pool.query(
+        `SELECT tipo, detalle, SUM(cantidad)::int AS cantidad FROM estadisticas
+          WHERE dia >= ${desde} AND detalle <> '' AND tipo IN ('visita','filtro','busqueda','busqueda_vacia','wa_general','pedido_abrir')
+          GROUP BY tipo, detalle ORDER BY cantidad DESC`,
+        [dias]
+      ),
     ])
-    res.json({ dias, productos: porProducto.rows, porDia: porDia.rows })
+    const agrupar = (tipo, max = 15) => porDetalle.rows.filter((r) => r.tipo === tipo).slice(0, max).map(({ detalle, cantidad }) => ({ detalle, cantidad }))
+    res.json({
+      dias,
+      productos: porProducto.rows,
+      porDia: porDia.rows,
+      origenes: agrupar('visita'),
+      filtros: agrupar('filtro'),
+      busquedas: agrupar('busqueda', 25),
+      busquedasVacias: agrupar('busqueda_vacia', 25),
+      whatsappGeneral: agrupar('wa_general'),
+      pedidoDesde: agrupar('pedido_abrir'),
+    })
   } catch (err) {
     fallo(err, res)
   }

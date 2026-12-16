@@ -116,8 +116,29 @@ function validarProducto(b = {}) {
   if (!Number.isInteger(cantidadMayoreo) || cantidadMayoreo < 2 || cantidadMayoreo > 999)
     errores.push('La cantidad para el precio por cantidad debe ser entre 2 y 999')
 
-  const colores = [...new Set((Array.isArray(b.colores) ? b.colores : []).map((c) => String(c).trim()).filter(Boolean))]
-  if (colores.length > 30 || colores.some((c) => c.length > 30)) errores.push('Colores inválidos')
+  // Partes de color: [{ parte: 'Esfera', colores: ['Rojo'] }, { parte: 'Letras', colores: ['Blanco'] }]
+  // (si llega la lista simple "colores" de la versión anterior, se toma como una sola parte)
+  const partesEntrada = Array.isArray(b.colores_partes)
+    ? b.colores_partes
+    : Array.isArray(b.colores) && b.colores.length
+      ? [{ parte: 'Color', colores: b.colores }]
+      : []
+  const vistasPartes = new Set()
+  const coloresPartes = partesEntrada
+    .map((pt) => ({
+      parte: String(pt?.parte ?? '').trim().slice(0, 30),
+      colores: [...new Set((Array.isArray(pt?.colores) ? pt.colores : []).map((c) => String(c).trim().slice(0, 30)).filter(Boolean))],
+    }))
+    .filter((pt) => pt.colores.length)
+  if (coloresPartes.length > 6) errores.push('Máximo 6 partes de color')
+  for (const pt of coloresPartes) {
+    if (!pt.parte) errores.push('Cada parte de color necesita un nombre')
+    else if (vistasPartes.has(pt.parte.toLowerCase())) errores.push(`La parte "${pt.parte}" está repetida`)
+    vistasPartes.add(pt.parte.toLowerCase())
+    if (pt.colores.length > 30) errores.push(`Demasiados colores en "${pt.parte}"`)
+  }
+  // "colores" queda como la suma de todos (para las muestras del catálogo)
+  const colores = [...new Set(coloresPartes.flatMap((pt) => pt.colores))]
 
   const textoEtiqueta = String(b.texto_etiqueta ?? '').trim().slice(0, 60) || null
 
@@ -152,6 +173,7 @@ function validarProducto(b = {}) {
       precio_mayoreo: precioMayoreo,
       cantidad_mayoreo: cantidadMayoreo,
       colores,
+      colores_partes: coloresPartes,
       personalizable: Boolean(b.personalizable),
       texto_etiqueta: textoEtiqueta,
       descuento_hasta: descuentoHasta,
@@ -203,11 +225,11 @@ router.post('/productos', async (req, res) => {
     const { rows } = await cliente.query(
       `INSERT INTO productos (nombre, material, dimensiones, descripcion, precio, descuento, fotos, disponible, orden,
                              descuento_monto, precio_mayoreo, cantidad_mayoreo,
-                             colores, personalizable, texto_etiqueta, descuento_hasta)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+                             colores, personalizable, texto_etiqueta, descuento_hasta, colores_partes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
       [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden,
        d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo,
-       d.colores, d.personalizable, d.texto_etiqueta, d.descuento_hasta]
+       d.colores, d.personalizable, d.texto_etiqueta, d.descuento_hasta, JSON.stringify(d.colores_partes)]
     )
     const id = rows[0].id
     if (d.categorias.length) {
@@ -241,11 +263,11 @@ router.put('/productos/:id', async (req, res) => {
           SET nombre=$1, material=$2, dimensiones=$3, descripcion=$4, precio=$5, descuento=$6,
               fotos=$7, disponible=$8, orden=$9,
               descuento_monto=$10, precio_mayoreo=$11, cantidad_mayoreo=$12,
-              colores=$13, personalizable=$14, texto_etiqueta=$15, descuento_hasta=$16
-        WHERE id=$17`,
+              colores=$13, personalizable=$14, texto_etiqueta=$15, descuento_hasta=$16, colores_partes=$17
+        WHERE id=$18`,
       [d.nombre, d.material, d.dimensiones, d.descripcion, d.precio, d.descuento, d.fotos, d.disponible, d.orden,
        d.descuento_monto, d.precio_mayoreo, d.cantidad_mayoreo,
-       d.colores, d.personalizable, d.texto_etiqueta, d.descuento_hasta, id]
+       d.colores, d.personalizable, d.texto_etiqueta, d.descuento_hasta, JSON.stringify(d.colores_partes), id]
     )
     if (r.rowCount === 0) {
       await cliente.query('ROLLBACK')

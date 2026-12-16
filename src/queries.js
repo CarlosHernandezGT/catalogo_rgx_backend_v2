@@ -10,7 +10,7 @@ export const SQL_PRODUCTOS = `
                THEN GREATEST(0, ROUND(p.precio * (100 - p.descuento) / 100.0, 2) - p.descuento_monto)
                ELSE p.precio END)::float AS precio_final,
          p.descuento_hasta,
-         p.colores, p.personalizable, p.texto_etiqueta,
+         p.colores, p.colores_partes, p.personalizable, p.texto_etiqueta,
          p.precio_mayoreo::float AS precio_mayoreo,
          p.cantidad_mayoreo,
          p.fotos, p.disponible, p.orden,

@@ -105,7 +105,15 @@ router.post('/pedidos', limite(60 * 60_000, 5, 'Ya enviaste varias solicitudes. 
 
 // ---------- Estadísticas anónimas ----------
 // El navegador manda { tipo, producto_id } con sendBeacon (texto plano). No se guarda nada de la persona.
-const TIPOS = new Set(['visita', 'vista', 'whatsapp', 'instagram', 'cotizacion'])
+const TIPOS = new Set([
+  'visita', 'vista', 'whatsapp', 'instagram', 'cotizacion',
+  'wa_general', 'pedido_abrir', 'pedido_enviar', 'filtro', 'busqueda', 'busqueda_vacia', 'compartir', 'aviso',
+])
+// Texto corto y limpio: minúsculas en búsquedas, sin saltos de línea, máximo 40 caracteres
+const limpiarDetalle = (tipo, d) => {
+  const t = String(d ?? '').replace(/\s+/g, ' ').trim().slice(0, 40)
+  return tipo === 'busqueda' || tipo === 'busqueda_vacia' ? t.toLowerCase() : t
+}
 
 router.post('/eventos', limite(60_000, 60, 'Demasiados eventos'), express.text({ type: '*/*', limit: '2kb' }), async (req, res) => {
   let datos
@@ -122,12 +130,12 @@ router.post('/eventos', limite(60_000, 60, 'Demasiados eventos'), express.text({
   try {
     // Fecha de Guatemala para que "hoy" coincida con tu día
     await pool.query(
-      `INSERT INTO estadisticas (dia, producto_id, tipo, cantidad)
-       SELECT (now() AT TIME ZONE 'America/Guatemala')::date, x.pid, x.tipo, COUNT(*)
-         FROM unnest($1::int[], $2::text[]) AS x(pid, tipo)
-        GROUP BY x.pid, x.tipo
-       ON CONFLICT (dia, producto_id, tipo) DO UPDATE SET cantidad = estadisticas.cantidad + EXCLUDED.cantidad`,
-      [validos.map((e) => e.producto_id ?? 0), validos.map((e) => e.tipo)]
+      `INSERT INTO estadisticas (dia, producto_id, tipo, detalle, cantidad)
+       SELECT (now() AT TIME ZONE 'America/Guatemala')::date, x.pid, x.tipo, x.detalle, COUNT(*)
+         FROM unnest($1::int[], $2::text[], $3::text[]) AS x(pid, tipo, detalle)
+        GROUP BY x.pid, x.tipo, x.detalle
+       ON CONFLICT (dia, producto_id, tipo, detalle) DO UPDATE SET cantidad = estadisticas.cantidad + EXCLUDED.cantidad`,
+      [validos.map((e) => e.producto_id ?? 0), validos.map((e) => e.tipo), validos.map((e) => limpiarDetalle(e.tipo, e.detalle))]
     )
     res.status(204).end()
   } catch (err) {
