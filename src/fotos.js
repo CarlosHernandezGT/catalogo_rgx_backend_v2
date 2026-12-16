@@ -5,7 +5,16 @@
 import crypto from 'node:crypto'
 import sharp from 'sharp'
 
-const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '')
+// Solo se usa el dominio del proyecto (https://xxxx.supabase.co). Así funciona aunque en
+// SUPABASE_URL se haya pegado la URL de la API con ruta (…/rest/v1, …/storage/v1, etc.).
+function soloDominio(url) {
+  try {
+    return new URL(String(url).trim()).origin
+  } catch {
+    return ''
+  }
+}
+const SUPABASE_URL = soloDominio(process.env.SUPABASE_URL || '')
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || ''
 const BUCKET = process.env.SUPABASE_BUCKET || 'fotos'
 
