@@ -41,7 +41,7 @@ router.get('/trabajos', limite(60_000, 120, 'Demasiadas solicitudes'), cachePubl
   try {
     res.json(
       await conCache('trabajos', async () =>
-        (await pool.query('SELECT id, titulo, descripcion, foto FROM trabajos WHERE visible ORDER BY orden, id DESC')).rows
+        (await pool.query('SELECT id, titulo, descripcion, foto, fotos FROM trabajos WHERE visible ORDER BY orden, id DESC')).rows
       )
     )
   } catch (err) {

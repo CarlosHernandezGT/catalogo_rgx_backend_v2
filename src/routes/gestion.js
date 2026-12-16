@@ -169,15 +169,22 @@ router.put('/ajustes/:clave', async (req, res) => {
 })
 
 // ---------- Trabajos entregados ----------
+const MAX_FOTOS_TRABAJO = 3
+
 function validarTrabajo(b = {}) {
   const titulo = texto(b.titulo, 120)
-  const foto = String(b.foto ?? '').trim()
+  // Acepta la lista "fotos" (1 a 3) o, por compatibilidad, una sola "foto"
+  const lista = Array.isArray(b.fotos) ? b.fotos : b.foto ? [b.foto] : []
+  const fotos = [...new Set(lista.map((x) => String(x ?? '').trim()))].filter(esFoto).slice(0, MAX_FOTOS_TRABAJO)
   const errores = []
   if (!titulo) errores.push('El título es obligatorio')
-  if (!esFoto(foto)) errores.push('Sube una foto')
+  if (!fotos.length) errores.push('Sube al menos una foto')
   return {
     errores,
-    d: { titulo, descripcion: texto(b.descripcion, 500), foto, visible: b.visible !== false, orden: Math.round(Number(b.orden) || 0) },
+    d: {
+      titulo, descripcion: texto(b.descripcion, 500), fotos, foto: fotos[0],
+      visible: b.visible !== false, orden: Math.round(Number(b.orden) || 0),
+    },
   }
 }
 
@@ -194,8 +201,8 @@ router.post('/trabajos', async (req, res) => {
   if (errores.length) return res.status(400).json({ error: errores.join('. ') })
   try {
     const { rows } = await pool.query(
-      'INSERT INTO trabajos (titulo, descripcion, foto, visible, orden) VALUES ($1,$2,$3,$4,$5) RETURNING *',
-      [d.titulo, d.descripcion, d.foto, d.visible, d.orden]
+      'INSERT INTO trabajos (titulo, descripcion, foto, fotos, visible, orden) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
+      [d.titulo, d.descripcion, d.foto, d.fotos, d.visible, d.orden]
     )
     limpiarCache()
     res.status(201).json(rows[0])
@@ -211,8 +218,8 @@ router.put('/trabajos/:id', async (req, res) => {
   if (errores.length) return res.status(400).json({ error: errores.join('. ') })
   try {
     const { rows } = await pool.query(
-      'UPDATE trabajos SET titulo=$1, descripcion=$2, foto=$3, visible=$4, orden=$5 WHERE id=$6 RETURNING *',
-      [d.titulo, d.descripcion, d.foto, d.visible, d.orden, id]
+      'UPDATE trabajos SET titulo=$1, descripcion=$2, foto=$3, fotos=$4, visible=$5, orden=$6 WHERE id=$7 RETURNING *',
+      [d.titulo, d.descripcion, d.foto, d.fotos, d.visible, d.orden, id]
     )
     if (!rows.length) return res.status(404).json({ error: 'Trabajo no encontrado' })
     limpiarCache()
@@ -455,6 +462,7 @@ async function fotosEnUso() {
   const { rows } = await pool.query(`
     SELECT unnest(fotos) AS f FROM productos
     UNION SELECT foto FROM trabajos
+    UNION SELECT unnest(fotos) FROM trabajos
     UNION SELECT unnest(fotos) FROM pedidos`)
   return new Set(rows.map((r) => r.f))
 }
