@@ -1,4 +1,4 @@
-// Finanzas del panel (requieren sesión): ventas, gastos y resumen.
+// Finanzas del panel (requieren sesión): saldo, ventas, gastos, movimientos y resumen.
 import { Router } from 'express'
 import { pool } from '../db.js'
 
@@ -259,6 +259,150 @@ router.delete('/gastos/:id', async (req, res) => {
 })
 
 // ---------- Resumen ----------
+// ---------- Saldo actual ----------
+// Saldo = saldo inicial + ventas - gastos + otros ingresos - retiros, desde la fecha del saldo inicial.
+// No depende del periodo elegido: es tu dinero de hoy.
+async function leerInicial(db = pool) {
+  const { rows } = await db.query("SELECT valor FROM configuracion WHERE clave = 'saldo_inicial'")
+  const v = rows[0]?.valor ?? {}
+  return { monto: Number(v.monto) || 0, fecha: FECHA.test(v.fecha ?? '') ? v.fecha : null }
+}
+
+router.get('/finanzas/saldo', async (_req, res) => {
+  try {
+    const inicial = await leerInicial()
+    const desde = inicial.fecha ?? '1900-01-01'
+    const [ventas, gastos, movs, hoy, ultimos] = await Promise.all([
+      pool.query(
+        `SELECT COALESCE(SUM(i.cantidad * i.precio_unitario), 0)::float AS total
+           FROM ventas v JOIN venta_items i ON i.venta_id = v.id WHERE v.fecha >= $1`, [desde]),
+      pool.query('SELECT COALESCE(SUM(monto), 0)::float AS total FROM gastos WHERE fecha >= $1', [desde]),
+      pool.query(
+        `SELECT COALESCE(SUM(monto) FILTER (WHERE tipo = 'ingreso'), 0)::float AS ingresos,
+                COALESCE(SUM(monto) FILTER (WHERE tipo = 'retiro'), 0)::float AS retiros
+           FROM movimientos WHERE fecha >= $1`, [desde]),
+      // Lo que entró y salió hoy
+      pool.query(
+        `SELECT
+           COALESCE((SELECT SUM(i.cantidad * i.precio_unitario) FROM ventas v JOIN venta_items i ON i.venta_id = v.id WHERE v.fecha = $1), 0)
+         + COALESCE((SELECT SUM(monto) FROM movimientos WHERE tipo = 'ingreso' AND fecha = $1), 0) AS entro,
+           COALESCE((SELECT SUM(monto) FROM gastos WHERE fecha = $1), 0)
+         + COALESCE((SELECT SUM(monto) FROM movimientos WHERE tipo = 'retiro' AND fecha = $1), 0) AS salio`, [hoyGT()]),
+      // Últimos 10 movimientos de todo tipo
+      pool.query(
+        `SELECT * FROM (
+           SELECT 'venta' AS tipo, v.id, to_char(v.fecha, 'YYYY-MM-DD') AS fecha, v.creado_en,
+                  COALESCE(NULLIF(v.cliente, ''), 'Venta #' || v.id) AS descripcion,
+                  (SELECT SUM(i.cantidad * i.precio_unitario) FROM venta_items i WHERE i.venta_id = v.id)::float AS monto
+             FROM ventas v WHERE v.fecha >= $1
+           UNION ALL
+           SELECT 'gasto', g.id, to_char(g.fecha, 'YYYY-MM-DD'), g.creado_en, g.descripcion, -g.monto::float FROM gastos g WHERE g.fecha >= $1
+           UNION ALL
+           SELECT m.tipo, m.id, to_char(m.fecha, 'YYYY-MM-DD'), m.creado_en, m.descripcion,
+                  CASE WHEN m.tipo = 'retiro' THEN -m.monto ELSE m.monto END::float
+             FROM movimientos m WHERE m.fecha >= $1
+         ) x ORDER BY fecha DESC, creado_en DESC LIMIT 10`, [desde]),
+    ])
+    const r = (n) => Math.round(n * 100) / 100
+    const v = ventas.rows[0].total, g = gastos.rows[0].total
+    const { ingresos, retiros } = movs.rows[0]
+    res.json({
+      inicial,
+      ventas: v, gastos: g, ingresos, retiros,
+      saldo: r(inicial.monto + v - g + ingresos - retiros),
+      hoy: { entro: r(Number(hoy.rows[0].entro)), salio: r(Number(hoy.rows[0].salio)) },
+      ultimos: ultimos.rows.map(({ creado_en, ...m }) => m),
+    })
+  } catch (err) {
+    fallo(err, res)
+  }
+})
+
+router.put('/finanzas/saldo-inicial', async (req, res) => {
+  const monto = dinero(req.body?.monto)
+  const fecha = req.body?.fecha || null
+  if (monto == null || !Number.isFinite(monto) || Math.abs(monto) > 10_000_000) return res.status(400).json({ error: 'Monto inválido' })
+  if (fecha && (!FECHA.test(fecha) || fecha > hoyGT())) return res.status(400).json({ error: 'Fecha inválida (no puede ser futura)' })
+  try {
+    await pool.query(
+      `INSERT INTO configuracion (clave, valor, actualizado) VALUES ('saldo_inicial', $1, now())
+       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, actualizado = now()`,
+      [JSON.stringify({ monto, fecha })]
+    )
+    res.json({ monto, fecha })
+  } catch (err) {
+    fallo(err, res)
+  }
+})
+
+// ---------- Otros ingresos y retiros ----------
+const COLS_MOV = `id, to_char(fecha, 'YYYY-MM-DD') AS fecha, tipo, descripcion, monto::float AS monto, notas`
+
+function validarMovimiento(b = {}) {
+  const errores = []
+  const fecha = FECHA.test(b.fecha ?? '') ? b.fecha : hoyGT()
+  const tipo = b.tipo === 'retiro' ? 'retiro' : b.tipo === 'ingreso' ? 'ingreso' : null
+  const descripcion = texto(b.descripcion, 200)
+  const monto = dinero(b.monto)
+  if (!tipo) errores.push('Tipo inválido')
+  if (!descripcion) errores.push('Escribe una descripción')
+  if (monto == null || !(monto > 0) || monto > 10_000_000) errores.push('El monto debe ser mayor a 0')
+  if (fecha > hoyGT()) errores.push('La fecha no puede ser futura')
+  return { errores, d: { fecha, tipo, descripcion, monto, notas: texto(b.notas, 500) } }
+}
+
+router.get('/movimientos', async (req, res) => {
+  const [desde, hasta] = rango(req.query)
+  try {
+    const { rows } = await pool.query(
+      `SELECT ${COLS_MOV} FROM movimientos WHERE fecha BETWEEN $1 AND $2 ORDER BY fecha DESC, id DESC`, [desde, hasta])
+    res.json({ desde, hasta, movimientos: rows })
+  } catch (err) {
+    fallo(err, res)
+  }
+})
+
+router.post('/movimientos', async (req, res) => {
+  const { errores, d } = validarMovimiento(req.body)
+  if (errores.length) return res.status(400).json({ error: errores.join('. ') })
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO movimientos (fecha, tipo, descripcion, monto, notas) VALUES ($1,$2,$3,$4,$5) RETURNING ${COLS_MOV}`,
+      [d.fecha, d.tipo, d.descripcion, d.monto, d.notas])
+    res.status(201).json(rows[0])
+  } catch (err) {
+    fallo(err, res)
+  }
+})
+
+router.put('/movimientos/:id', async (req, res) => {
+  const id = idParam(req, res)
+  if (!id) return
+  const { errores, d } = validarMovimiento(req.body)
+  if (errores.length) return res.status(400).json({ error: errores.join('. ') })
+  try {
+    const { rows } = await pool.query(
+      `UPDATE movimientos SET fecha=$1, tipo=$2, descripcion=$3, monto=$4, notas=$5 WHERE id=$6 RETURNING ${COLS_MOV}`,
+      [d.fecha, d.tipo, d.descripcion, d.monto, d.notas, id])
+    if (!rows.length) return res.status(404).json({ error: 'Movimiento no encontrado' })
+    res.json(rows[0])
+  } catch (err) {
+    fallo(err, res)
+  }
+})
+
+router.delete('/movimientos/:id', async (req, res) => {
+  const id = idParam(req, res)
+  if (!id) return
+  try {
+    const r = await pool.query('DELETE FROM movimientos WHERE id = $1', [id])
+    if (!r.rowCount) return res.status(404).json({ error: 'Movimiento no encontrado' })
+    res.status(204).end()
+  } catch (err) {
+    fallo(err, res)
+  }
+})
+
 router.get('/finanzas/resumen', async (req, res) => {
   const [desde, hasta] = rango(req.query)
   const p = [desde, hasta]
